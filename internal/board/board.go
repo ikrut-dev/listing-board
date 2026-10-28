@@ -5,12 +5,26 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"time"
 )
 
 var (
 	ErrNotFound  = errors.New("not found")
 	ErrDuplicate = errors.New("duplicate")
+	ErrConflict  = errors.New("conflict")
+)
+
+const (
+	StatusDraft   = "draft"
+	StatusRunning = "running"
+	StatusSuccess = "success"
+	StatusFailed  = "failed"
+
+	StepPending = "pending"
+	StepDone    = "done"
+
+	ErrBrochureMissing = "Brochure is missing"
 )
 
 type User struct {
@@ -35,15 +49,19 @@ type Job struct {
 	Filename  string    `json:"filename"`
 	Checklist []Step    `json:"checklist"`
 	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	UpdatedAt time.Time `json:"-"`
 }
 
 func NewChecklist() []Step {
 	return []Step{
-		{Label: "Reading the brochure", State: "pending"},
-		{Label: "Checking the address", State: "pending"},
-		{Label: "Publishing the sheet", State: "pending"},
+		{Label: "Reading the brochure", State: StepPending},
+		{Label: "Checking the address", State: StepPending},
+		{Label: "Publishing the sheet", State: StepPending},
 	}
+}
+
+func BrochurePath(dataDir, userID, jobID string) string {
+	return filepath.Join(dataDir, userID, jobID, "body")
 }
 
 func NewID() string {
@@ -62,7 +80,6 @@ func randomHex(n int) string {
 	return hex.EncodeToString(buf)
 }
 
-// Store is the persistence used by the HTTP API.
 type Store interface {
 	CreateUser(ctx context.Context, email, passwordHash string) (User, error)
 	UserByEmail(ctx context.Context, email string) (User, error)

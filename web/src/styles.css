@@ -68,6 +68,11 @@ button {
   cursor: pointer;
 }
 
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 button.ghost, button.row {
   background: transparent;
   color: inherit;
@@ -105,6 +110,14 @@ ol {
 
 li.done {
   color: #3d6b45;
+}
+
+li.done::after {
+  content: " ✓";
+}
+
+.status.running {
+  color: #8a6a1f;
 }
 
 .muted, .status {

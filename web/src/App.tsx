@@ -8,9 +8,12 @@ type Job = {
   address: string;
   status: string;
   error: string;
+  runId: string;
   filename: string;
   checklist: Step[];
 };
+
+const POLL_MS = 1000;
 
 type Account = { id: string; email: string };
 
@@ -29,7 +32,7 @@ export function App() {
   const [me, setMe] = useState<Account | null>(null);
   const [ready, setReady] = useState(false);
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [selected, setSelected] = useState<Job | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -48,6 +51,30 @@ export function App() {
       .then(setJobs)
       .catch((err: Error) => setError(err.message));
   }, [me]);
+
+  const anyRunning = jobs.some((job) => job.status === "running");
+  useEffect(() => {
+    if (!me || !anyRunning) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      api<Job[]>("/api/jobs")
+        .then((next) => {
+          if (!cancelled) {
+            setJobs(next);
+          }
+        })
+        .catch(() => {});
+    }, POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [me, anyRunning]);
+
+  const selected = jobs.find((job) => job.id === selectedId) ?? null;
+  const replace = (job: Job) => setJobs((current) => current.map((item) => (item.id === job.id ? job : item)));
 
   if (!ready) {
     return <p className="muted">Loading…</p>;
@@ -68,7 +95,7 @@ export function App() {
           onClick={() => {
             api("/api/logout", { method: "POST" }).finally(() => {
               setMe(null);
-              setSelected(null);
+              setSelectedId(null);
             });
           }}
         >
@@ -79,7 +106,7 @@ export function App() {
       <Create
         onCreated={(job) => {
           setJobs((current) => [job, ...current]);
-          setSelected(job);
+          setSelectedId(job.id);
           setError("");
         }}
         onError={setError}
@@ -89,7 +116,7 @@ export function App() {
           {jobs.length === 0 ? <li className="muted">No sheets yet.</li> : null}
           {jobs.map((job) => (
             <li key={job.id}>
-              <button className={selected?.id === job.id ? "row on" : "row"} onClick={() => setSelected(job)}>
+              <button className={selected?.id === job.id ? "row on" : "row"} onClick={() => setSelectedId(job.id)}>
                 <span>
                   <strong>{job.title}</strong>
                   <span className="muted">{job.address}</span>
@@ -100,14 +127,7 @@ export function App() {
           ))}
         </ul>
         {selected ? (
-          <Sheet
-            job={selected}
-            onChange={(job) => {
-              setSelected(job);
-              setJobs((current) => current.map((item) => (item.id === job.id ? job : item)));
-            }}
-            onError={setError}
-          />
+          <Sheet job={selected} onChange={replace} onError={setError} />
         ) : (
           <p className="muted">Select a sheet.</p>
         )}
@@ -160,32 +180,44 @@ function Auth({ onIn }: { onIn: (account: Account) => void }) {
   );
 }
 
+function attach(id: string, file: File): Promise<Job> {
+  const body = new FormData();
+  body.append("file", file);
+  return api<Job>("/api/jobs/" + id + "/file", { method: "POST", body });
+}
+
 function Create({ onCreated, onError }: { onCreated: (job: Job) => void; onError: (message: string) => void }) {
   const [title, setTitle] = useState("");
   const [address, setAddress] = useState("");
   const [file, setFile] = useState<File | null>(null);
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const form = event.currentTarget;
     if (!file) {
       onError("Choose a brochure file");
       return;
     }
+    let job: Job;
     try {
-      const job = await api<Job>("/api/jobs", {
+      job = await api<Job>("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title, address }),
       });
-      const body = new FormData();
-      body.append("file", file);
-      const saved = await api<Job>("/api/jobs/" + job.id + "/file", { method: "POST", body });
-      setTitle("");
-      setAddress("");
-      setFile(null);
-      onCreated(saved);
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not create the sheet");
+      return;
+    }
+    setTitle("");
+    setAddress("");
+    setFile(null);
+    form.reset();
+    try {
+      onCreated(await attach(job.id, file));
+    } catch (err) {
+      onCreated(job);
+      onError(err instanceof Error ? err.message : "Could not attach the brochure");
     }
   }
 
@@ -222,13 +254,32 @@ function Sheet({
   onChange: (job: Job) => void;
   onError: (message: string) => void;
 }) {
+  const [busy, setBusy] = useState(false);
+
   async function start() {
     onError("");
+    setBusy(true);
     try {
-      const next = await api<Job>("/api/jobs/" + job.id + "/start", { method: "POST" });
-      onChange(next);
+      onChange(await api<Job>("/api/jobs/" + job.id + "/start", { method: "POST" }));
     } catch (err) {
       onError(err instanceof Error ? err.message : "Could not start the sheet");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function upload(file: File | undefined) {
+    if (!file) {
+      return;
+    }
+    onError("");
+    setBusy(true);
+    try {
+      onChange(await attach(job.id, file));
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Could not attach the brochure");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -237,8 +288,14 @@ function Sheet({
       <h2>{job.title}</h2>
       <p>{job.address}</p>
       <p className={"status " + job.status}>{job.status}</p>
-      {job.filename ? <p className="muted">{job.filename}</p> : null}
-      {job.error ? <p className="error">{job.error}</p> : null}
+      {job.filename ? (
+        <p>
+          <a className="muted" href={"/api/jobs/" + job.id + "/file"}>
+            {job.filename}
+          </a>
+        </p>
+      ) : null}
+      {job.status === "failed" && job.error ? <p className="error">{job.error}</p> : null}
       <ol>
         {job.checklist.map((step) => (
           <li key={step.label} className={step.state}>
@@ -246,7 +303,25 @@ function Sheet({
           </li>
         ))}
       </ol>
-      {job.status === "draft" ? <button onClick={start}>Start</button> : null}
+      {job.status === "draft" && !job.filename ? (
+        <label>
+          Brochure
+          <input
+            type="file"
+            accept=".pdf,.txt,application/pdf,text/plain"
+            disabled={busy}
+            onChange={(event) => {
+              void upload(event.target.files?.[0]);
+              event.target.value = "";
+            }}
+          />
+        </label>
+      ) : null}
+      {job.status === "draft" ? (
+        <button onClick={start} disabled={busy || !job.filename}>
+          Start
+        </button>
+      ) : null}
     </article>
   );
 }

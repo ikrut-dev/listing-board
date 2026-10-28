@@ -41,11 +41,35 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func OpenRetry(dsn string, wait time.Duration) (*Store, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		st, err := Open(dsn)
+		if err == nil {
+			return st, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func (s *Store) migrate() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := s.db.ExecContext(ctx, schemaSQL)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7140301)`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (board.User, error) {
@@ -141,19 +165,66 @@ func (s *Store) UpdateJob(ctx context.Context, job board.Job) error {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE jobs
 		SET status = $1, error = $2, run_id = $3, filename = $4, checklist = $5, updated_at = $6
-		WHERE id = $7
+		WHERE id = $7 AND (run_id = '' OR run_id = $3)
 	`, job.Status, job.Error, job.RunID, job.Filename, string(raw), job.UpdatedAt.UTC(), job.ID)
+	if isUnique(err) {
+		return board.ErrConflict
+	}
 	if err != nil {
 		return err
 	}
+	return s.affectedOne(ctx, res, job.ID)
+}
+
+func (s *Store) RunningJobs(ctx context.Context) ([]board.Job, error) {
+	rows, err := s.db.QueryContext(ctx, jobSelect+` WHERE status = 'running' ORDER BY updated_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []board.Job
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *Store) SaveRun(ctx context.Context, job board.Job) error {
+	raw, err := json.Marshal(job.Checklist)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = $1, error = $2, checklist = $3, updated_at = $4
+		WHERE id = $5 AND status = 'running' AND run_id = $6
+	`, job.Status, job.Error, string(raw), job.UpdatedAt.UTC(), job.ID, job.RunID)
+	if err != nil {
+		return err
+	}
+	return s.affectedOne(ctx, res, job.ID)
+}
+
+func (s *Store) affectedOne(ctx context.Context, res sql.Result, id string) error {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if n > 0 {
+		return nil
+	}
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)`, id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
 		return board.ErrNotFound
 	}
-	return nil
+	return board.ErrConflict
 }
 
 const jobSelect = `

@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -11,13 +13,20 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"listingboard/internal/board"
 )
 
-const sessionCookie = "lb_session"
+const (
+	sessionCookie = "lb_session"
+	maxBrochure   = 1 << 20
+	maxUploadBody = maxBrochure + 64<<10
+)
+
+var errTooLarge = errors.New("brochure too large")
 
 type Server struct {
 	store   board.Store
@@ -188,7 +197,7 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		UserID:    user.ID,
 		Title:     title,
 		Address:   address,
-		Status:    "draft",
+		Status:    board.StatusDraft,
 		Checklist: board.NewChecklist(),
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -201,10 +210,11 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.current(w, r); !ok {
+	user, ok := s.current(w, r)
+	if !ok {
 		return
 	}
-	job, ok := s.load(w, r)
+	job, ok := s.load(w, r, user)
 	if !ok {
 		return
 	}
@@ -212,50 +222,49 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.current(w, r); !ok {
-		return
-	}
-	job, ok := s.load(w, r)
+	user, ok := s.current(w, r)
 	if !ok {
 		return
 	}
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeErr(w, http.StatusBadRequest, "Brochure upload was incomplete")
+	job, ok := s.load(w, r, user)
+	if !ok {
 		return
 	}
-	file, header, err := r.FormFile("file")
+	if job.Filename != "" {
+		writeErr(w, http.StatusBadRequest, "This sheet already has a brochure")
+		return
+	}
+	name, data, err := readBrochure(w, r)
+	if errors.Is(err, errTooLarge) {
+		writeErr(w, http.StatusBadRequest, "Brochure must be 1 MiB or smaller")
+		return
+	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Choose a brochure file")
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer file.Close()
-	name := filenameFromHeader(header)
-	if strings.TrimSpace(name) == "" || !headerAllows(name, header.Header.Get("Content-Type")) {
+	if brochureType(data) == "" {
 		writeErr(w, http.StatusBadRequest, "Brochure must be a PDF or a text file")
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(file, 8<<20+1))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "Brochure upload was incomplete")
-		return
-	}
-	if len(data) > 8<<20 {
-		writeErr(w, http.StatusBadRequest, "Brochure is too large")
-		return
-	}
-	dir := filepath.Join(s.dataDir, job.ID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dst := board.BrochurePath(s.dataDir, user.ID, job.ID)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not store the brochure")
 		return
 	}
-	dst := filepath.Join(dir, name)
-	if err := os.WriteFile(dst, data, 0o644); err != nil {
+	err = writeNew(dst, data)
+	if errors.Is(err, fs.ErrExist) {
+		writeErr(w, http.StatusBadRequest, "This sheet already has a brochure")
+		return
+	}
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not store the brochure")
 		return
 	}
 	job.Filename = name
 	job.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
+		_ = os.Remove(dst)
 		writeErr(w, http.StatusInternalServerError, "Could not store the brochure")
 		return
 	}
@@ -263,10 +272,11 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.current(w, r); !ok {
+	user, ok := s.current(w, r)
+	if !ok {
 		return
 	}
-	job, ok := s.load(w, r)
+	job, ok := s.load(w, r, user)
 	if !ok {
 		return
 	}
@@ -274,14 +284,40 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Attach a brochure first")
 		return
 	}
-	job.Status = "success"
+	if job.Status != board.StatusDraft {
+		writeJSON(w, http.StatusOK, job)
+		return
+	}
+	jobs, err := s.store.ListJobs(r.Context(), user.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "Could not start the sheet")
+		return
+	}
+	for _, other := range jobs {
+		if other.ID != job.ID && other.Status == board.StatusRunning {
+			writeErr(w, http.StatusConflict, "Another sheet is already running")
+			return
+		}
+	}
+	job.Status = board.StatusRunning
 	job.RunID = board.NewID()
 	job.Error = ""
-	for i := range job.Checklist {
-		job.Checklist[i].State = "done"
-	}
+	job.Checklist = board.NewChecklist()
 	job.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpdateJob(r.Context(), job); err != nil {
+	err = s.store.UpdateJob(r.Context(), job)
+	if errors.Is(err, board.ErrConflict) {
+		current, ok := s.load(w, r, user)
+		if !ok {
+			return
+		}
+		if current.Status != board.StatusDraft {
+			writeJSON(w, http.StatusOK, current)
+			return
+		}
+		writeErr(w, http.StatusConflict, "Another sheet is already running")
+		return
+	}
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "Could not start the sheet")
 		return
 	}
@@ -289,10 +325,11 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.current(w, r); !ok {
+	user, ok := s.current(w, r)
+	if !ok {
 		return
 	}
-	job, ok := s.load(w, r)
+	job, ok := s.load(w, r, user)
 	if !ok {
 		return
 	}
@@ -300,19 +337,24 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Not found")
 		return
 	}
-	f, err := os.Open(filepath.Join(s.dataDir, job.ID, job.Filename))
+	data, err := os.ReadFile(board.BrochurePath(s.dataDir, job.UserID, job.ID))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "Not found")
 		return
 	}
-	defer f.Close()
-	w.Header().Set("Content-Disposition", "attachment; filename="+strconvQuote(filepath.Base(job.Filename)))
-	http.ServeContent(w, r, filepath.Base(job.Filename), job.UpdatedAt, f)
+	w.Header().Set("Content-Type", brochureType(data))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(job.Filename)})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Disposition", disposition)
+	http.ServeContent(w, r, "", job.UpdatedAt, bytes.NewReader(data))
 }
 
-func (s *Server) load(w http.ResponseWriter, r *http.Request) (board.Job, bool) {
+func (s *Server) load(w http.ResponseWriter, r *http.Request, user board.User) (board.Job, bool) {
 	job, err := s.store.Job(r.Context(), r.PathValue("id"))
-	if errors.Is(err, board.ErrNotFound) {
+	if errors.Is(err, board.ErrNotFound) || (err == nil && job.UserID != user.ID) {
 		writeErr(w, http.StatusNotFound, "Not found")
 		return board.Job{}, false
 	}
@@ -353,23 +395,81 @@ func (s *Server) openSession(w http.ResponseWriter, r *http.Request, user board.
 	return nil
 }
 
-func filenameFromHeader(header *multipart.FileHeader) string {
-	_, params, err := mime.ParseMediaType(header.Header.Get("Content-Disposition"))
-	if err == nil {
-		if name := strings.TrimSpace(params["filename"]); name != "" {
-			return name
-		}
+func readBrochure(w http.ResponseWriter, r *http.Request) (string, []byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBody)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		return "", nil, errors.New("Brochure upload was incomplete")
 	}
-	return header.Filename
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			return "", nil, errors.New("Choose a brochure file")
+		}
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			return "", nil, errTooLarge
+		}
+		if err != nil {
+			return "", nil, errors.New("Brochure upload was incomplete")
+		}
+		if part.FormName() != "file" {
+			continue
+		}
+		name := partFilename(part)
+		if name == "" {
+			return "", nil, errors.New("Choose a brochure file")
+		}
+		data, err := io.ReadAll(io.LimitReader(part, maxBrochure+1))
+		if errors.As(err, &tooBig) || len(data) > maxBrochure {
+			return "", nil, errTooLarge
+		}
+		if err != nil {
+			return "", nil, errors.New("Brochure upload was incomplete")
+		}
+		return name, data, nil
+	}
 }
 
-func headerAllows(name, contentType string) bool {
-	ct := strings.ToLower(contentType)
-	lower := strings.ToLower(name)
-	if strings.Contains(ct, "pdf") || strings.Contains(ct, "text/plain") {
-		return true
+func partFilename(part *multipart.Part) string {
+	name := part.FileName()
+	if _, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition")); err == nil {
+		if raw, ok := params["filename"]; ok {
+			name = raw
+		}
 	}
-	return strings.HasSuffix(lower, ".pdf") || strings.HasSuffix(lower, ".txt")
+	name = strings.ReplaceAll(strings.ToValidUTF8(name, ""), "\x00", "")
+	return strings.TrimSpace(name)
+}
+
+func brochureType(data []byte) string {
+	switch {
+	case len(data) == 0:
+		return ""
+	case bytes.HasPrefix(data, []byte("%PDF-")):
+		return "application/pdf"
+	case utf8.Valid(data) && bytes.IndexByte(data, 0) < 0:
+		return "text/plain; charset=utf-8"
+	default:
+		return ""
+	}
+}
+
+func writeNew(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -385,11 +485,6 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 
 func writeErr(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
-}
-
-func strconvQuote(value string) string {
-	b, _ := json.Marshal(value)
-	return string(b)
 }
 
 func withCORS(next http.Handler) http.Handler {
