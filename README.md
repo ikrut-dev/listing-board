@@ -18,7 +18,7 @@ docker compose up --build
 
 Open http://localhost:8080. Postgres is published on `localhost:54329` (`board` / `board`, database `board`).
 
-`go test ./...` needs Go 1.23 and does not need Postgres. The UI in `web/` is React and TypeScript. `npm run dev` serves it at http://localhost:5173 and proxies `/api` to port 8080.
+`go test ./...` needs Go 1.26+ and does not need Postgres. The UI in `web/` is React and TypeScript. `npm run dev` serves it at http://localhost:5173 and proxies `/api` to port 8080.
 
 ## API
 
